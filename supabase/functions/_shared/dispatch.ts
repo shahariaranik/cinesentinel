@@ -250,13 +250,17 @@ async function sendEmail(
   };
 }
 
+function normalizeBotToken(raw: string): string {
+  return raw.trim().replace(/^bot(?=\d+:)/i, "");
+}
+
 async function sendTelegram(
   config: Record<string, string>,
   secrets: Record<string, string>,
   payload: NotificationPayload,
   sequenceIndex?: { current: number; total: number }
 ): Promise<DispatchResult> {
-  const botToken = (secrets.bot_token || Deno.env.get("TELEGRAM_BOT_TOKEN") || "").trim();
+  const botToken = normalizeBotToken(secrets.bot_token || Deno.env.get("TELEGRAM_BOT_TOKEN") || "");
   const chatId = (config.chat_id || "").trim();
 
   if (!botToken) {
@@ -295,8 +299,8 @@ async function sendTelegram(
   const data = await res.json().catch(() => ({}));
   if (!res.ok || !data?.ok) {
     let msg = data?.description || `Telegram HTTP ${res.status}`;
-    if (res.status === 401) {
-      msg = "Invalid Telegram Bot Token (401 Unauthorized). Check your token from @BotFather.";
+    if (res.status === 401 || res.status === 404) {
+      msg = `Telegram Bot Token rejected (${res.status} ${msg}). Paste only the token from @BotFather (e.g. 123456:ABC...) without 'bot' prefix.`;
     } else if (String(msg).toLowerCase().includes("chat not found")) {
       msg = `Chat ID "${chatId}" not found. Open your bot in Telegram and send /start first.`;
     }
@@ -326,7 +330,7 @@ export async function detectTelegramBotAndChats(
   chats?: Array<{ id: string; label: string }>;
   error?: string;
 }> {
-  let botToken = (botTokenOverride ?? "").trim();
+  let botToken = normalizeBotToken(botTokenOverride ?? "");
   if (!botToken) {
     const { data: provider } = await supabase
       .from("notification_providers")
@@ -340,7 +344,9 @@ export async function detectTelegramBotAndChats(
         .select("secret_payload")
         .eq("provider_id", provider.id)
         .maybeSingle();
-      botToken = String((secretRow?.secret_payload as Record<string, string> | undefined)?.bot_token ?? "").trim();
+      botToken = normalizeBotToken(
+        String((secretRow?.secret_payload as Record<string, string> | undefined)?.bot_token ?? "")
+      );
     }
   }
   if (!botToken) {

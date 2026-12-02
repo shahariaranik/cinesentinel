@@ -27,9 +27,18 @@ Deno.serve(async (req: Request) => {
   }
 
   const supabase = createServiceClient();
-  const cronSecret = Deno.env.get("MONITOR_CRON_SECRET");
+  let cronSecret = Deno.env.get("MONITOR_CRON_SECRET");
   const reqCronSecret = req.headers.get("x-cron-secret");
   const authHeader = req.headers.get("Authorization");
+
+  if (!cronSecret && reqCronSecret) {
+    const { data: cfg } = await supabase
+      .from("internal_scheduler_config")
+      .select("value")
+      .eq("key", "cron_secret")
+      .maybeSingle();
+    cronSecret = cfg?.value ?? undefined;
+  }
 
   let authorizedUserId: string | null = null;
   const isCron = Boolean(cronSecret && reqCronSecret && reqCronSecret === cronSecret);
@@ -336,63 +345,57 @@ Deno.serve(async (req: Request) => {
             const channel = provider.channel as NotificationChannel;
             if (!monitorChannels.includes(channel)) continue;
 
-            // Custom repeat count (e.g. 5 emails when booking/schedule appears)
-            const configuredRepeat = Number((provider.config as Record<string, unknown>)?.repeat_count ?? 1);
-            const isMajorChange =
-              ch.severity === "critical" ||
-              ch.eventType === "show_schedule_first_detected" ||
-              ch.eventType === "movie_first_detected";
-            const repeatCount =
-              (channel === "email" || channel === "telegram") && isMajorChange
-                ? Math.min(Math.max(1, configuredRepeat || 1), 10)
-                : 1;
+            // Enforce 5-minute cooldown: at most 1 message per 5 minutes per monitor+channel
+            const fiveMinAgo = new Date(Date.now() - 5 * 60_000).toISOString();
+            const { data: recentJob } = await supabase
+              .from("notification_jobs")
+              .select("id")
+              .eq("monitor_id", monitor.id)
+              .eq("channel", channel)
+              .in("status", ["sent", "delivered"])
+              .gte("created_at", fiveMinAgo)
+              .limit(1)
+              .maybeSingle();
 
-            for (let i = 1; i <= repeatCount; i++) {
-              const { data: jobRow } = await supabase
+            if (recentJob) continue;
+
+            const { data: jobRow } = await supabase
+              .from("notification_jobs")
+              .insert({
+                user_id: monitor.user_id,
+                monitor_id: monitor.id,
+                event_id: eventRow?.id ?? null,
+                channel,
+                status: "pending",
+                priority: ch.severity,
+                payload: notifPayload,
+              })
+              .select("id, user_id, channel, payload")
+              .single();
+
+            if (jobRow) {
+              const res = await dispatchNotificationJob(supabase, jobRow);
+              await supabase
                 .from("notification_jobs")
-                .insert({
-                  user_id: monitor.user_id,
-                  monitor_id: monitor.id,
-                  event_id: eventRow?.id ?? null,
-                  channel,
-                  status: "pending",
-                  priority: ch.severity,
-                  payload: notifPayload,
-                })
-                .select("id, user_id, channel, payload")
-                .single();
-
-              if (jobRow) {
-                const res = await dispatchNotificationJob(
-                  supabase,
-                  jobRow,
-                  repeatCount > 1 ? { current: i, total: repeatCount } : undefined
-                );
-                await supabase
-                  .from("notification_jobs")
-                  .update({
-                    status: res.status,
-                    attempts: 1,
-                    provider_message_id: res.providerMessageId ?? null,
-                    error_message: res.errorMessage ?? null,
-                    sent_at: res.status !== "failed" ? new Date().toISOString() : null,
-                    delivered_at: res.status === "delivered" ? new Date().toISOString() : null,
-                  })
-                  .eq("id", jobRow.id);
-
-                await supabase.from("notification_delivery_logs").insert({
-                  job_id: jobRow.id,
-                  user_id: monitor.user_id,
-                  channel,
+                .update({
                   status: res.status,
-                  http_status: res.httpStatus ?? null,
-                  provider_response: res.providerResponse ?? null,
+                  attempts: 1,
+                  provider_message_id: res.providerMessageId ?? null,
                   error_message: res.errorMessage ?? null,
-                });
+                  sent_at: res.status !== "failed" ? new Date().toISOString() : null,
+                  delivered_at: res.status === "delivered" ? new Date().toISOString() : null,
+                })
+                .eq("id", jobRow.id);
 
-                // If the first attempt failed, don't spam remaining repeats
-                if (res.status === "failed") break;
-              }
+              await supabase.from("notification_delivery_logs").insert({
+                job_id: jobRow.id,
+                user_id: monitor.user_id,
+                channel,
+                status: res.status,
+                http_status: res.httpStatus ?? null,
+                provider_response: res.providerResponse ?? null,
+                error_message: res.errorMessage ?? null,
+              });
             }
           }
         }

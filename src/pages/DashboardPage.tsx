@@ -55,7 +55,17 @@ export function DashboardPage() {
       supabase.from("notification_jobs").select("*").order("created_at", { ascending: false }).limit(50),
     ]);
 
-    if (monRes.data) setMonitors(monRes.data);
+    if (monRes.data) {
+      setMonitors(monRes.data);
+      // Auto-run an immediate initial check for any newly provisioned monitor never checked yet
+      const unchecked = monRes.data.filter((m: MonitorRow) => m.is_enabled && !m.last_checked_at);
+      if (unchecked.length > 0) {
+        supabase.functions
+          .invoke("monitor-run", { body: { monitorId: unchecked[0].id, force: true } })
+          .then(() => loadDashboard())
+          .catch(() => {});
+      }
+    }
     if (healthRes.data) {
       const map: Record<string, MonitoringHealthRow> = {};
       for (const h of healthRes.data) map[h.monitor_id] = h;

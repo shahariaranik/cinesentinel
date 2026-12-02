@@ -80,7 +80,17 @@ export function MonitorsPage() {
         supabase.from("monitoring_health").insert({ monitor_id: mon.id, user_id: user.id }),
       ]);
 
-      toast.success(`Monitor created for ${movieName.trim()}`);
+      // Trigger an immediate initial check right after creating the monitor
+      const { data: runData } = await supabase.functions.invoke("monitor-run", {
+        body: { monitorId: mon.id, force: true },
+      });
+
+      const stage = runData?.results?.[0]?.status;
+      toast.success(
+        stage
+          ? `Monitor created & checked: ${stage.replace(/_/g, " ")}`
+          : `Monitor created for ${movieName.trim()}`
+      );
       setMovieName("");
       setMovieSlug("");
       setShowAdd(false);
