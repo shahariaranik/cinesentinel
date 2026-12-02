@@ -131,10 +131,8 @@ export function NotificationsPage() {
         >
           <option value="all">All Channels</option>
           <option value="web_push">Web Push</option>
-          <option value="email">Email</option>
+          <option value="email">Email (Gmail SMTP)</option>
           <option value="telegram">Telegram</option>
-          <option value="whatsapp">WhatsApp</option>
-          <option value="sms">SMS</option>
         </select>
         <select
           value={statusFilter}

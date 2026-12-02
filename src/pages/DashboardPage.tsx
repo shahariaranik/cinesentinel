@@ -515,7 +515,9 @@ export function DashboardPage() {
               </Link>
             </CardHeader>
             <CardContent className="space-y-2.5">
-              {providers.map((p) => (
+              {providers
+                .filter((p) => ["web_push", "email", "telegram"].includes(p.channel))
+                .map((p) => (
                 <div
                   key={p.id}
                   className="flex items-center justify-between rounded-lg bg-zinc-950/60 border border-zinc-800/70 px-3 py-2"

@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useState } from "react";
-import { Bell, Mail, MessageSquare, Phone, Save, Send, Shield } from "lucide-react";
+import { Bell, Mail, MessageSquare, Save, Search, Send, Shield } from "lucide-react";
 import { toast } from "sonner";
 import { supabase, isSupabaseConfigured } from "@/lib/supabase";
 import { useAuth } from "@/contexts/AuthContext";
@@ -29,21 +29,21 @@ export function SettingsPage() {
   const [dupMinutes, setDupMinutes] = useState(30);
   const [repeatAlerts, setRepeatAlerts] = useState(false);
 
-  // Channel Configs
+  // Email (Gmail SMTP) Config
   const [emailEnabled, setEmailEnabled] = useState(true);
   const [recipientEmail, setRecipientEmail] = useState("");
+  const [smtpUser, setSmtpUser] = useState("");
+  const [smtpAppPassword, setSmtpAppPassword] = useState("");
+  const [emailRepeatCount, setEmailRepeatCount] = useState(5);
+  const [emailStatus, setEmailStatus] = useState<string | null>(null);
+
+  // Telegram Bot Config
   const [tgEnabled, setTgEnabled] = useState(false);
   const [tgChatId, setTgChatId] = useState("");
   const [tgBotToken, setTgBotToken] = useState("");
-  const [waEnabled, setWaEnabled] = useState(false);
-  const [waPhoneId, setWaPhoneId] = useState("");
-  const [waRecipient, setWaRecipient] = useState("");
-  const [waToken, setWaToken] = useState("");
-  const [smsEnabled, setSmsEnabled] = useState(false);
-  const [smsTo, setSmsTo] = useState("");
-  const [smsFrom, setSmsFrom] = useState("");
-  const [smsSid, setSmsSid] = useState("");
-  const [smsToken, setSmsToken] = useState("");
+  const [tgRepeatCount, setTgRepeatCount] = useState(1);
+  const [tgStatus, setTgStatus] = useState<string | null>(null);
+  const [detectingTg, setDetectingTg] = useState(false);
 
   const loadSettings = useCallback(async () => {
     if (!user || !isSupabaseConfigured) {
@@ -79,17 +79,26 @@ export function SettingsPage() {
         if (p.channel === "email") {
           setEmailEnabled(p.is_enabled);
           setRecipientEmail(p.config?.recipient_email || user.email || "");
+          setSmtpUser(p.config?.smtp_user || "");
+          setEmailRepeatCount(Number(p.config?.repeat_count || 5));
+          setEmailStatus(
+            p.last_test_status === "failed"
+              ? `Last test failed: ${p.last_error}`
+              : p.last_test_status === "success"
+              ? "Last test succeeded"
+              : null
+          );
         } else if (p.channel === "telegram") {
           setTgEnabled(p.is_enabled);
           setTgChatId(p.config?.chat_id || "");
-        } else if (p.channel === "whatsapp") {
-          setWaEnabled(p.is_enabled);
-          setWaPhoneId(p.config?.phone_number_id || "");
-          setWaRecipient(p.config?.recipient_phone || "");
-        } else if (p.channel === "sms") {
-          setSmsEnabled(p.is_enabled);
-          setSmsTo(p.config?.to_number || "");
-          setSmsFrom(p.config?.from_number || "");
+          setTgRepeatCount(Number(p.config?.repeat_count || 1));
+          setTgStatus(
+            p.last_test_status === "failed"
+              ? `Last test failed: ${p.last_error}`
+              : p.last_test_status === "success"
+              ? "Connected & verified"
+              : null
+          );
         }
       }
     }
@@ -137,32 +146,90 @@ export function SettingsPage() {
     else toast.error(res.error || "Failed to enable push");
   };
 
-  const saveChannel = async (
-    channel: "email" | "telegram" | "whatsapp" | "sms",
-    config: Record<string, string>,
-    secrets: Record<string, string>,
-    enabled: boolean
-  ) => {
-    const cleanSecrets = Object.fromEntries(
-      Object.entries(secrets).filter(([, v]) => v && v.trim().length > 0)
-    );
+  const saveEmailChannel = async () => {
+    const cleanPass = smtpAppPassword.replace(/\s+/g, "").trim();
+    const repeat = Math.min(Math.max(1, Number(emailRepeatCount) || 1), 10);
     const { error } = await supabase.rpc("save_provider_secret", {
-      p_channel: channel,
-      p_config: config,
-      p_secret_payload: cleanSecrets,
-      p_is_enabled: enabled,
+      p_channel: "email",
+      p_config: {
+        recipient_email: recipientEmail.trim(),
+        smtp_user: smtpUser.trim(),
+        smtp_host: "smtp.gmail.com",
+        smtp_port: "465",
+        repeat_count: String(repeat),
+      },
+      p_secret_payload: cleanPass ? { smtp_app_password: cleanPass } : {},
+      p_is_enabled: emailEnabled,
     });
     if (error) toast.error(error.message);
-    else toast.success(`${channel.toUpperCase()} settings saved securely`);
+    else {
+      setSmtpAppPassword("");
+      toast.success(`Gmail SMTP settings saved (${repeat} email(s) per alert)`);
+      loadSettings();
+    }
   };
 
-  const testChannel = async (channel: string) => {
-    const { data, error } = await supabase.functions.invoke("test-notification", {
-      body: { channel },
+  const saveTelegramChannel = async () => {
+    const cleanToken = tgBotToken.trim();
+    const repeat = Math.min(Math.max(1, Number(tgRepeatCount) || 1), 10);
+    const { error } = await supabase.rpc("save_provider_secret", {
+      p_channel: "telegram",
+      p_config: {
+        chat_id: tgChatId.trim(),
+        repeat_count: String(repeat),
+      },
+      p_secret_payload: cleanToken ? { bot_token: cleanToken } : {},
+      p_is_enabled: tgEnabled,
     });
     if (error) toast.error(error.message);
-    else if (data?.status === "failed") toast.error(data.errorMessage || "Test failed");
-    else toast.success(`Test ${channel} sent (${data?.status})`);
+    else {
+      setTgBotToken("");
+      toast.success("Telegram settings saved securely");
+      loadSettings();
+    }
+  };
+
+  const detectTelegramChat = async () => {
+    setDetectingTg(true);
+    try {
+      const { data, error } = await supabase.functions.invoke("test-notification", {
+        body: { action: "telegram-detect", botToken: tgBotToken.trim() || undefined },
+      });
+      if (error) throw error;
+      if (!data?.ok) {
+        toast.error(data?.error || "Could not verify Telegram bot");
+        return;
+      }
+      if (data.chats && data.chats.length > 0) {
+        const latest = data.chats[data.chats.length - 1];
+        setTgChatId(latest.id);
+        setTgEnabled(true);
+        toast.success(`Bot @${data.botUsername} verified! Detected chat: ${latest.label} (${latest.id}). Click Save Telegram.`);
+      } else {
+        toast.info(`Bot @${data.botUsername} verified! Now open t.me/${data.botUsername} in Telegram, send /start, and click Detect Chat ID again.`);
+      }
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Failed to detect Telegram chat");
+    } finally {
+      setDetectingTg(false);
+    }
+  };
+
+  const testChannel = async (channel: "web_push" | "email" | "telegram", testRepeat = false) => {
+    const { data, error } = await supabase.functions.invoke("test-notification", {
+      body: { channel, testRepeat },
+    });
+    if (error) {
+      toast.error(error.message);
+      return;
+    }
+    if (data?.status === "failed") {
+      toast.error(data.errorMessage || "Test failed");
+    } else {
+      const countText = data?.sentCount > 1 ? ` (${data.sentCount}x sent)` : "";
+      toast.success(`Test ${channel} succeeded (${data?.status})${countText}`);
+    }
+    loadSettings();
   };
 
   if (loading) return <div className="p-8 text-center text-zinc-400">Loading settings...</div>;
@@ -172,7 +239,7 @@ export function SettingsPage() {
       <div>
         <h1 className="font-display text-2xl font-bold text-zinc-100">Settings</h1>
         <p className="text-sm text-zinc-400">
-          Configure monitoring behavior, notification channels, quiet hours, and security.
+          Configure monitoring behavior, Gmail SMTP, Telegram Bot alerts, Browser Push, and security.
         </p>
       </div>
 
@@ -261,6 +328,144 @@ export function SettingsPage() {
         </CardContent>
       </Card>
 
+      {/* Gmail / Google SMTP */}
+      <Card>
+        <CardHeader className="flex flex-row items-center justify-between">
+          <div>
+            <CardTitle className="flex items-center gap-2">
+              <Mail className="h-4 w-4 text-sky-400" /> Email Alerts (Google / Gmail SMTP)
+            </CardTitle>
+            <CardDescription>
+              Send instant alerts via your Gmail account using a 16-character Google App Password.
+            </CardDescription>
+          </div>
+          <Switch checked={emailEnabled} onCheckedChange={setEmailEnabled} />
+        </CardHeader>
+        <CardContent className="space-y-3">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div className="space-y-1">
+              <label className="text-xs text-zinc-400">Gmail Sender Address</label>
+              <Input
+                type="email"
+                placeholder="yourname@gmail.com"
+                value={smtpUser}
+                onChange={(e) => setSmtpUser(e.target.value)}
+              />
+            </div>
+            <div className="space-y-1">
+              <label className="text-xs text-zinc-400">Google App Password (leave blank to keep saved)</label>
+              <Input
+                type="password"
+                placeholder="xxxx xxxx xxxx xxxx"
+                value={smtpAppPassword}
+                onChange={(e) => setSmtpAppPassword(e.target.value)}
+              />
+            </div>
+            <div className="space-y-1">
+              <label className="text-xs text-zinc-400">Recipient Email</label>
+              <Input
+                type="email"
+                placeholder="alerts@example.com"
+                value={recipientEmail}
+                onChange={(e) => setRecipientEmail(e.target.value)}
+              />
+            </div>
+            <div className="space-y-1">
+              <label className="text-xs text-zinc-400">Emails per Major Alert (1–10, e.g. 5)</label>
+              <Input
+                type="number"
+                min={1}
+                max={10}
+                value={emailRepeatCount}
+                onChange={(e) => setEmailRepeatCount(Number(e.target.value))}
+              />
+            </div>
+          </div>
+
+          {emailStatus && (
+            <p className={`text-xs ${emailStatus.includes("failed") ? "text-red-400" : "text-emerald-400"}`}>
+              {emailStatus}
+            </p>
+          )}
+
+          <div className="flex flex-wrap gap-2 pt-1">
+            <Button size="sm" onClick={saveEmailChannel}>
+              <Save className="h-3.5 w-3.5" /> Save Gmail SMTP
+            </Button>
+            <Button size="sm" variant="outline" onClick={() => testChannel("email", false)}>
+              <Send className="h-3.5 w-3.5" /> Test 1 Email
+            </Button>
+            <Button size="sm" variant="outline" onClick={() => testChannel("email", true)}>
+              <Send className="h-3.5 w-3.5" /> Test {emailRepeatCount}x Burst
+            </Button>
+          </div>
+        </CardContent>
+      </Card>
+
+      {/* Telegram */}
+      <Card>
+        <CardHeader className="flex flex-row items-center justify-between">
+          <div>
+            <CardTitle className="flex items-center gap-2">
+              <MessageSquare className="h-4 w-4 text-indigo-400" /> Telegram Bot Alerts
+            </CardTitle>
+            <CardDescription>
+              Create a bot via @BotFather, send <code>/start</code> to your bot, then click Detect Chat ID.
+            </CardDescription>
+          </div>
+          <Switch checked={tgEnabled} onCheckedChange={setTgEnabled} />
+        </CardHeader>
+        <CardContent className="space-y-3">
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+            <div className="space-y-1">
+              <label className="text-xs text-zinc-400">Bot Token (leave blank to keep saved)</label>
+              <Input
+                type="password"
+                placeholder="123456:ABC-DEF..."
+                value={tgBotToken}
+                onChange={(e) => setTgBotToken(e.target.value)}
+              />
+            </div>
+            <div className="space-y-1">
+              <label className="text-xs text-zinc-400">Telegram Chat ID</label>
+              <Input
+                placeholder="e.g. 123456789"
+                value={tgChatId}
+                onChange={(e) => setTgChatId(e.target.value)}
+              />
+            </div>
+            <div className="space-y-1">
+              <label className="text-xs text-zinc-400">Messages per Alert (1–10)</label>
+              <Input
+                type="number"
+                min={1}
+                max={10}
+                value={tgRepeatCount}
+                onChange={(e) => setTgRepeatCount(Number(e.target.value))}
+              />
+            </div>
+          </div>
+
+          {tgStatus && (
+            <p className={`text-xs ${tgStatus.includes("failed") ? "text-red-400" : "text-emerald-400"}`}>
+              {tgStatus}
+            </p>
+          )}
+
+          <div className="flex flex-wrap gap-2 pt-1">
+            <Button size="sm" variant="secondary" onClick={detectTelegramChat} disabled={detectingTg}>
+              <Search className="h-3.5 w-3.5" /> {detectingTg ? "Checking..." : "Detect Chat ID"}
+            </Button>
+            <Button size="sm" onClick={saveTelegramChannel}>
+              <Save className="h-3.5 w-3.5" /> Save Telegram
+            </Button>
+            <Button size="sm" variant="outline" onClick={() => testChannel("telegram", false)}>
+              <Send className="h-3.5 w-3.5" /> Test Telegram
+            </Button>
+          </div>
+        </CardContent>
+      </Card>
+
       {/* Web Push */}
       <Card>
         <CardHeader>
@@ -276,164 +481,6 @@ export function SettingsPage() {
           </Button>
         </CardContent>
       </Card>
-
-      {/* Email */}
-      <Card>
-        <CardHeader className="flex flex-row items-center justify-between">
-          <div>
-            <CardTitle className="flex items-center gap-2">
-              <Mail className="h-4 w-4 text-sky-400" /> Email Alerts (Resend)
-            </CardTitle>
-            <CardDescription>Formatted HTML alerts with direct Star Cineplex booking links.</CardDescription>
-          </div>
-          <Switch checked={emailEnabled} onCheckedChange={setEmailEnabled} />
-        </CardHeader>
-        <CardContent className="space-y-3">
-          <Input
-            type="email"
-            placeholder="Recipient email"
-            value={recipientEmail}
-            onChange={(e) => setRecipientEmail(e.target.value)}
-          />
-          <div className="flex gap-2">
-            <Button
-              size="sm"
-              onClick={() => saveChannel("email", { recipient_email: recipientEmail }, {}, emailEnabled)}
-            >
-              Save Email
-            </Button>
-            <Button size="sm" variant="outline" onClick={() => testChannel("email")}>
-              Test Email
-            </Button>
-          </div>
-        </CardContent>
-      </Card>
-
-      {/* Telegram */}
-      <Card>
-        <CardHeader className="flex flex-row items-center justify-between">
-          <div>
-            <CardTitle className="flex items-center gap-2">
-              <MessageSquare className="h-4 w-4 text-indigo-400" /> Telegram Bot Alerts
-            </CardTitle>
-            <CardDescription>Bot token is stored securely on the backend and never exposed.</CardDescription>
-          </div>
-          <Switch checked={tgEnabled} onCheckedChange={setTgEnabled} />
-        </CardHeader>
-        <CardContent className="space-y-3">
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-            <Input
-              type="password"
-              placeholder="Bot Token (leave blank to keep existing)"
-              value={tgBotToken}
-              onChange={(e) => setTgBotToken(e.target.value)}
-            />
-            <Input
-              placeholder="Telegram Chat ID (e.g. 123456789)"
-              value={tgChatId}
-              onChange={(e) => setTgChatId(e.target.value)}
-            />
-          </div>
-          <div className="flex gap-2">
-            <Button
-              size="sm"
-              onClick={() =>
-                saveChannel("telegram", { chat_id: tgChatId }, { bot_token: tgBotToken }, tgEnabled)
-              }
-            >
-              Save Telegram
-            </Button>
-            <Button size="sm" variant="outline" onClick={() => testChannel("telegram")}>
-              Test Telegram
-            </Button>
-          </div>
-        </CardContent>
-      </Card>
-
-      {/* WhatsApp & SMS */}
-      <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
-        <Card>
-          <CardHeader className="flex flex-row items-center justify-between">
-            <div>
-              <CardTitle>WhatsApp Business Cloud</CardTitle>
-              <CardDescription>Official Meta Graph API (requires business verification).</CardDescription>
-            </div>
-            <Switch checked={waEnabled} onCheckedChange={setWaEnabled} />
-          </CardHeader>
-          <CardContent className="space-y-2.5">
-            <Input
-              placeholder="Phone Number ID"
-              value={waPhoneId}
-              onChange={(e) => setWaPhoneId(e.target.value)}
-            />
-            <Input
-              placeholder="Recipient Phone (+8801...)"
-              value={waRecipient}
-              onChange={(e) => setWaRecipient(e.target.value)}
-            />
-            <Input
-              type="password"
-              placeholder="Access Token (optional if set in Secrets)"
-              value={waToken}
-              onChange={(e) => setWaToken(e.target.value)}
-            />
-            <Button
-              size="sm"
-              onClick={() =>
-                saveChannel(
-                  "whatsapp",
-                  { phone_number_id: waPhoneId, recipient_phone: waRecipient },
-                  { access_token: waToken },
-                  waEnabled
-                )
-              }
-            >
-              Save WhatsApp
-            </Button>
-          </CardContent>
-        </Card>
-
-        <Card>
-          <CardHeader className="flex flex-row items-center justify-between">
-            <div>
-              <CardTitle className="flex items-center gap-2">
-                <Phone className="h-4 w-4" /> SMS (Twilio)
-              </CardTitle>
-              <CardDescription>Optional carrier SMS alerts (carrier fees apply).</CardDescription>
-            </div>
-            <Switch checked={smsEnabled} onCheckedChange={setSmsEnabled} />
-          </CardHeader>
-          <CardContent className="space-y-2.5">
-            <Input placeholder="To Number (+8801...)" value={smsTo} onChange={(e) => setSmsTo(e.target.value)} />
-            <Input placeholder="From Number (+1...)" value={smsFrom} onChange={(e) => setSmsFrom(e.target.value)} />
-            <Input
-              type="password"
-              placeholder="Twilio Account SID"
-              value={smsSid}
-              onChange={(e) => setSmsSid(e.target.value)}
-            />
-            <Input
-              type="password"
-              placeholder="Twilio Auth Token"
-              value={smsToken}
-              onChange={(e) => setSmsToken(e.target.value)}
-            />
-            <Button
-              size="sm"
-              onClick={() =>
-                saveChannel(
-                  "sms",
-                  { to_number: smsTo, from_number: smsFrom },
-                  { account_sid: smsSid, auth_token: smsToken },
-                  smsEnabled
-                )
-              }
-            >
-              Save SMS
-            </Button>
-          </CardContent>
-        </Card>
-      </div>
 
       {/* Security */}
       <Card>

@@ -1,8 +1,12 @@
 // =============================================================================
 // CineSentinel: Edge Function `test-notification`
-// Allows authenticated users to test any channel or retry a failed job.
+// Tests Web Push, Gmail SMTP / Email, Telegram Bot, detects Chat IDs, or retries jobs.
 // =============================================================================
-import { createServiceClient, dispatchNotificationJob } from "../_shared/dispatch.ts";
+import {
+  createServiceClient,
+  detectTelegramBotAndChats,
+  dispatchNotificationJob,
+} from "../_shared/dispatch.ts";
 import type { NotificationChannel, NotificationPayload } from "../_shared/notifications.ts";
 
 const corsHeaders = {
@@ -35,9 +39,20 @@ Deno.serve(async (req: Request) => {
   const userId = userData.user.id;
 
   const body = (await req.json().catch(() => ({}))) as {
+    action?: "telegram-detect";
+    botToken?: string;
     channel?: NotificationChannel;
     retryJobId?: string;
+    testRepeat?: boolean;
   };
+
+  if (body.action === "telegram-detect") {
+    const info = await detectTelegramBotAndChats(supabase, userId, body.botToken);
+    return new Response(JSON.stringify(info), {
+      status: 200,
+      headers: { ...corsHeaders, "Content-Type": "application/json" },
+    });
+  }
 
   if (body.retryJobId) {
     const { data: job } = await supabase
@@ -62,7 +77,7 @@ Deno.serve(async (req: Request) => {
         attempts: (job.attempts ?? 0) + 1,
         provider_message_id: res.providerMessageId ?? null,
         error_message: res.errorMessage ?? null,
-        sent_at: res.status === "sent" || res.status === "delivered" ? new Date().toISOString() : null,
+        sent_at: res.status !== "failed" ? new Date().toISOString() : null,
         delivered_at: res.status === "delivered" ? new Date().toISOString() : null,
       })
       .eq("id", job.id);
@@ -103,50 +118,75 @@ Deno.serve(async (req: Request) => {
     bookingUrl: null,
   };
 
-  const { data: jobRow } = await supabase
-    .from("notification_jobs")
-    .insert({
-      user_id: userId,
-      channel: body.channel,
-      status: "pending",
-      priority: "high",
-      payload: testPayload,
-    })
-    .select("id, user_id, channel, payload")
-    .single();
-
-  if (!jobRow) {
-    return new Response(JSON.stringify({ error: "Failed to create test job" }), {
-      status: 500,
-      headers: { ...corsHeaders, "Content-Type": "application/json" },
-    });
+  let repeatCount = 1;
+  if (body.testRepeat && (body.channel === "email" || body.channel === "telegram")) {
+    const { data: prov } = await supabase
+      .from("notification_providers")
+      .select("config")
+      .eq("user_id", userId)
+      .eq("channel", body.channel)
+      .maybeSingle();
+    const configured = Number((prov?.config as Record<string, unknown> | undefined)?.repeat_count ?? 1);
+    repeatCount = Math.min(Math.max(1, configured || 1), 10);
   }
 
-  const res = await dispatchNotificationJob(supabase, jobRow);
+  let lastRes = { status: "failed" as "sent" | "delivered" | "failed", errorMessage: "No jobs run" as string | undefined };
+  let sentCount = 0;
 
-  await supabase
-    .from("notification_jobs")
-    .update({
-      status: res.status,
-      attempts: 1,
-      provider_message_id: res.providerMessageId ?? null,
-      error_message: res.errorMessage ?? null,
-      sent_at: res.status === "sent" || res.status === "delivered" ? new Date().toISOString() : null,
-      delivered_at: res.status === "delivered" ? new Date().toISOString() : null,
-    })
-    .eq("id", jobRow.id);
+  for (let i = 1; i <= repeatCount; i++) {
+    const { data: jobRow } = await supabase
+      .from("notification_jobs")
+      .insert({
+        user_id: userId,
+        channel: body.channel,
+        status: "pending",
+        priority: "high",
+        payload: testPayload,
+      })
+      .select("id, user_id, channel, payload")
+      .single();
+
+    if (!jobRow) {
+      return new Response(JSON.stringify({ error: "Failed to create test job" }), {
+        status: 500,
+        headers: { ...corsHeaders, "Content-Type": "application/json" },
+      });
+    }
+
+    const res = await dispatchNotificationJob(
+      supabase,
+      jobRow,
+      repeatCount > 1 ? { current: i, total: repeatCount } : undefined
+    );
+    lastRes = { status: res.status, errorMessage: res.errorMessage };
+
+    await supabase
+      .from("notification_jobs")
+      .update({
+        status: res.status,
+        attempts: 1,
+        provider_message_id: res.providerMessageId ?? null,
+        error_message: res.errorMessage ?? null,
+        sent_at: res.status !== "failed" ? new Date().toISOString() : null,
+        delivered_at: res.status === "delivered" ? new Date().toISOString() : null,
+      })
+      .eq("id", jobRow.id);
+
+    if (res.status === "failed") break;
+    sentCount++;
+  }
 
   await supabase
     .from("notification_providers")
     .update({
       last_tested_at: new Date().toISOString(),
-      last_test_status: res.status === "failed" ? "failed" : "success",
-      last_error: res.errorMessage ?? null,
+      last_test_status: lastRes.status === "failed" ? "failed" : "success",
+      last_error: lastRes.errorMessage ?? null,
     })
     .eq("user_id", userId)
     .eq("channel", body.channel);
 
-  return new Response(JSON.stringify(res), {
+  return new Response(JSON.stringify({ ...lastRes, sentCount, repeatCount }), {
     status: 200,
     headers: { ...corsHeaders, "Content-Type": "application/json" },
   });

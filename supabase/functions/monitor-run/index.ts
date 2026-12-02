@@ -59,23 +59,16 @@ Deno.serve(async (req: Request) => {
     // empty body is fine
   }
 
-  const now = new Date();
-  const nowIso = now.toISOString();
+  const nowIso = new Date().toISOString();
 
-  // 1. Select due monitors
   let query = supabase
     .from("monitors")
     .select("*, monitor_configs(*)")
     .eq("is_enabled", true);
 
-  if (authorizedUserId) {
-    query = query.eq("user_id", authorizedUserId);
-  }
-  if (body.monitorId) {
-    query = query.eq("id", body.monitorId);
-  } else if (!body.force) {
-    query = query.or(`next_check_at.is.null,next_check_at.lte.${nowIso}`);
-  }
+  if (authorizedUserId) query = query.eq("user_id", authorizedUserId);
+  if (body.monitorId) query = query.eq("id", body.monitorId);
+  else if (!body.force) query = query.or(`next_check_at.is.null,next_check_at.lte.${nowIso}`);
 
   const { data: monitors, error: monErr } = await query;
   if (monErr) {
@@ -92,7 +85,6 @@ Deno.serve(async (req: Request) => {
     });
   }
 
-  // Filter out globally paused users
   const userIds = Array.from(new Set(monitors.map((m) => m.user_id)));
   const { data: appSettingsList } = await supabase
     .from("app_settings")
@@ -111,7 +103,6 @@ Deno.serve(async (req: Request) => {
     });
   }
 
-  // 2. Fetch Star Cineplex catalog once per batch to respect rate limits
   const fetchStart = Date.now();
   let catalog: Awaited<ReturnType<typeof fetchStarCineplexCatalog>> | null = null;
   let fetchError: string | null = null;
@@ -125,12 +116,10 @@ Deno.serve(async (req: Request) => {
 
   const results: Array<{ monitorId: string; status: string; eventsCreated: number }> = [];
 
-  // 3. Process each monitor with execution locking
   for (const monitor of activeMonitors) {
     const lockId = crypto.randomUUID();
     const lockExpiry = new Date(Date.now() + 55_000).toISOString();
 
-    // Clean expired locks first, then try to acquire
     await supabase.from("monitor_locks").delete().eq("monitor_id", monitor.id).lt("expires_at", nowIso);
 
     const { error: lockErr } = await supabase.from("monitor_locks").insert({
@@ -141,7 +130,6 @@ Deno.serve(async (req: Request) => {
     });
 
     if (lockErr) {
-      // Another worker holds the lock
       await supabase.from("monitor_execution_logs").insert({
         monitor_id: monitor.id,
         user_id: monitor.user_id,
@@ -157,7 +145,6 @@ Deno.serve(async (req: Request) => {
       const nextCheck = new Date(Date.now() + (monitor.interval_minutes || 1) * 60_000).toISOString();
 
       if (fetchError || !catalog) {
-        // Handle error & preserve last known valid state
         await supabase
           .from("monitors")
           .update({
@@ -182,7 +169,6 @@ Deno.serve(async (req: Request) => {
         continue;
       }
 
-      // Normalize Star Cineplex data
       const snapshot = normalizeStarCineplexData(catalog.movies, catalog.shows, catalog.venues, {
         id: monitor.id,
         movieName: monitor.movie_name,
@@ -192,7 +178,6 @@ Deno.serve(async (req: Request) => {
       });
       const contentHash = await computeSnapshotHash(snapshot);
 
-      // Load previous snapshot
       const { data: prevRow } = await supabase
         .from("monitor_snapshots")
         .select("id, content_hash, normalized_data")
@@ -204,7 +189,6 @@ Deno.serve(async (req: Request) => {
       const prevSnapshot = (prevRow?.normalized_data as NormalizedSnapshot | undefined) ?? null;
       const hashChanged = !prevRow || prevRow.content_hash !== contentHash;
 
-      // Save snapshot if changed or first run
       let snapshotId = prevRow?.id ?? null;
       if (hashChanged) {
         const { data: newSnap } = await supabase
@@ -225,10 +209,8 @@ Deno.serve(async (req: Request) => {
         snapshotId = newSnap?.id ?? snapshotId;
       }
 
-      // Detect meaningful changes
       const changes = detectMeaningfulChanges(prevSnapshot, snapshot, monitor.movie_name);
 
-      // Recovery event if previously in error
       if (monitor.status === "error") {
         changes.push({
           eventType: "monitoring_recovered",
@@ -240,7 +222,6 @@ Deno.serve(async (req: Request) => {
         });
       }
 
-      // Update monitor record
       await supabase
         .from("monitors")
         .update({
@@ -275,7 +256,6 @@ Deno.serve(async (req: Request) => {
 
       await updateHealth(supabase, monitor.id, monitor.user_id, true, fetchDurationMs, null);
 
-      // Create detected events & dispatch notifications
       let eventsCreated = 0;
       if (changes.length > 0) {
         const { data: prefs } = await supabase
@@ -286,19 +266,21 @@ Deno.serve(async (req: Request) => {
 
         const { data: providers } = await supabase
           .from("notification_providers")
-          .select("channel, is_enabled, is_configured")
+          .select("channel, is_enabled, config")
           .eq("user_id", monitor.user_id)
           .eq("is_enabled", true);
 
-        const enabledChannels = (providers ?? []).map((p) => p.channel as NotificationChannel);
-        const monitorChannels = (monitor.monitor_configs?.enabled_channels as string[] | undefined) ?? enabledChannels;
-        const targetChannels = enabledChannels.filter((c) => monitorChannels.includes(c));
+        const activeProviders = (providers ?? []).filter((p) =>
+          ["web_push", "email", "telegram"].includes(p.channel)
+        );
+        const monitorChannels =
+          (monitor.monitor_configs?.enabled_channels as string[] | undefined) ??
+          activeProviders.map((p) => p.channel);
 
         const dedupWindowMins = prefs?.duplicate_suppression_minutes ?? 30;
         const dedupSince = new Date(Date.now() - dedupWindowMins * 60_000).toISOString();
 
         for (const ch of changes) {
-          // Deduplication check
           const { data: existingDup } = await supabase
             .from("detected_events")
             .select("id")
@@ -350,44 +332,67 @@ Deno.serve(async (req: Request) => {
             nowIso
           );
 
-          for (const channel of targetChannels) {
-            const { data: jobRow } = await supabase
-              .from("notification_jobs")
-              .insert({
-                user_id: monitor.user_id,
-                monitor_id: monitor.id,
-                event_id: eventRow?.id ?? null,
-                channel,
-                status: "pending",
-                priority: ch.severity,
-                payload: notifPayload,
-              })
-              .select("id, user_id, channel, payload")
-              .single();
+          for (const provider of activeProviders) {
+            const channel = provider.channel as NotificationChannel;
+            if (!monitorChannels.includes(channel)) continue;
 
-            if (jobRow) {
-              const res = await dispatchNotificationJob(supabase, jobRow);
-              await supabase
+            // Custom repeat count (e.g. 5 emails when booking/schedule appears)
+            const configuredRepeat = Number((provider.config as Record<string, unknown>)?.repeat_count ?? 1);
+            const isMajorChange =
+              ch.severity === "critical" ||
+              ch.eventType === "show_schedule_first_detected" ||
+              ch.eventType === "movie_first_detected";
+            const repeatCount =
+              (channel === "email" || channel === "telegram") && isMajorChange
+                ? Math.min(Math.max(1, configuredRepeat || 1), 10)
+                : 1;
+
+            for (let i = 1; i <= repeatCount; i++) {
+              const { data: jobRow } = await supabase
                 .from("notification_jobs")
-                .update({
-                  status: res.status,
-                  attempts: 1,
-                  provider_message_id: res.providerMessageId ?? null,
-                  error_message: res.errorMessage ?? null,
-                  sent_at: res.status === "sent" || res.status === "delivered" ? new Date().toISOString() : null,
-                  delivered_at: res.status === "delivered" ? new Date().toISOString() : null,
+                .insert({
+                  user_id: monitor.user_id,
+                  monitor_id: monitor.id,
+                  event_id: eventRow?.id ?? null,
+                  channel,
+                  status: "pending",
+                  priority: ch.severity,
+                  payload: notifPayload,
                 })
-                .eq("id", jobRow.id);
+                .select("id, user_id, channel, payload")
+                .single();
 
-              await supabase.from("notification_delivery_logs").insert({
-                job_id: jobRow.id,
-                user_id: monitor.user_id,
-                channel,
-                status: res.status,
-                http_status: res.httpStatus ?? null,
-                provider_response: res.providerResponse ?? null,
-                error_message: res.errorMessage ?? null,
-              });
+              if (jobRow) {
+                const res = await dispatchNotificationJob(
+                  supabase,
+                  jobRow,
+                  repeatCount > 1 ? { current: i, total: repeatCount } : undefined
+                );
+                await supabase
+                  .from("notification_jobs")
+                  .update({
+                    status: res.status,
+                    attempts: 1,
+                    provider_message_id: res.providerMessageId ?? null,
+                    error_message: res.errorMessage ?? null,
+                    sent_at: res.status !== "failed" ? new Date().toISOString() : null,
+                    delivered_at: res.status === "delivered" ? new Date().toISOString() : null,
+                  })
+                  .eq("id", jobRow.id);
+
+                await supabase.from("notification_delivery_logs").insert({
+                  job_id: jobRow.id,
+                  user_id: monitor.user_id,
+                  channel,
+                  status: res.status,
+                  http_status: res.httpStatus ?? null,
+                  provider_response: res.providerResponse ?? null,
+                  error_message: res.errorMessage ?? null,
+                });
+
+                // If the first attempt failed, don't spam remaining repeats
+                if (res.status === "failed") break;
+              }
             }
           }
         }

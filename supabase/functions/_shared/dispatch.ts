@@ -1,7 +1,9 @@
 // =============================================================================
 // CineSentinel: Deno Notification Provider Dispatchers
+// Supports: Web Push (VAPID), Gmail SMTP (Nodemailer) / Resend, Telegram Bot
 // =============================================================================
 import webpush from "npm:web-push@3.6.7";
+import nodemailer from "npm:nodemailer@6.9.16";
 import { createClient, type SupabaseClient } from "npm:@supabase/supabase-js@2.47.10";
 import {
   formatEmailHtml,
@@ -25,11 +27,11 @@ export async function dispatchNotificationJob(
     user_id: string;
     channel: NotificationChannel;
     payload: NotificationPayload;
-  }
+  },
+  sequenceIndex?: { current: number; total: number }
 ): Promise<DispatchResult> {
   const { channel, payload, user_id } = job;
 
-  // Load provider config + secret
   const { data: provider } = await supabase
     .from("notification_providers")
     .select("id, is_enabled, is_configured, config")
@@ -52,19 +54,13 @@ export async function dispatchNotificationJob(
     return await sendWebPush(supabase, user_id, payload);
   }
   if (channel === "email") {
-    return await sendResendEmail(supabase, user_id, config, payload);
+    return await sendEmail(supabase, user_id, config, secrets, payload, sequenceIndex);
   }
   if (channel === "telegram") {
-    return await sendTelegram(config, secrets, payload);
-  }
-  if (channel === "whatsapp") {
-    return await sendWhatsApp(config, secrets, payload);
-  }
-  if (channel === "sms") {
-    return await sendTwilioSms(config, secrets, payload);
+    return await sendTelegram(config, secrets, payload, sequenceIndex);
   }
 
-  return { status: "failed", errorMessage: `Unsupported channel: ${channel}` };
+  return { status: "failed", errorMessage: `Channel "${channel}" is out of scope or unsupported.` };
 }
 
 async function sendWebPush(
@@ -88,9 +84,7 @@ async function sendWebPush(
     .eq("user_id", userId)
     .eq("is_active", true);
 
-  if (error) {
-    return { status: "failed", errorMessage: error.message };
-  }
+  if (error) return { status: "failed", errorMessage: error.message };
   if (!subs || subs.length === 0) {
     return { status: "failed", errorMessage: "No active browser push subscriptions found." };
   }
@@ -112,10 +106,7 @@ async function sendWebPush(
   for (const sub of subs) {
     try {
       const res = await webpush.sendNotification(
-        {
-          endpoint: sub.endpoint,
-          keys: { p256dh: sub.p256dh, auth: sub.auth },
-        },
+        { endpoint: sub.endpoint, keys: { p256dh: sub.p256dh, auth: sub.auth } },
         pushBody
       );
       lastHttp = res.statusCode;
@@ -127,7 +118,6 @@ async function sendWebPush(
     } catch (err: unknown) {
       const statusCode = (err as { statusCode?: number })?.statusCode;
       if (statusCode === 404 || statusCode === 410) {
-        // Subscription expired or unsubscribed — deactivate cleanly
         await supabase.from("push_subscriptions").update({ is_active: false }).eq("id", sub.id);
       }
       errors.push(err instanceof Error ? err.message : String(err));
@@ -136,41 +126,96 @@ async function sendWebPush(
 
   if (successCount > 0) {
     return {
-      status: "sent", // Push service accepted it; OS delivery is async
+      status: "sent",
       httpStatus: lastHttp || 201,
       providerResponse: { sentToSubscriptions: successCount, totalSubscriptions: subs.length },
     };
   }
-  return {
-    status: "failed",
-    errorMessage: errors.join("; ") || "All push subscriptions failed",
-  };
+  return { status: "failed", errorMessage: errors.join("; ") || "All push subscriptions failed" };
 }
 
-async function sendResendEmail(
+async function sendEmail(
   supabase: SupabaseClient,
   userId: string,
   config: Record<string, string>,
-  payload: NotificationPayload
+  secrets: Record<string, string>,
+  payload: NotificationPayload,
+  sequenceIndex?: { current: number; total: number }
 ): Promise<DispatchResult> {
-  const apiKey = Deno.env.get("RESEND_API_KEY");
-  const fromEmail = Deno.env.get("RESEND_FROM_EMAIL") || "CineSentinel <onboarding@resend.dev>";
-
-  if (!apiKey) {
-    return { status: "failed", errorMessage: "RESEND_API_KEY not configured on server." };
-  }
-
-  let toEmail = config.recipient_email;
+  let toEmail = (config.recipient_email ?? "").trim();
   if (!toEmail) {
     const { data: profile } = await supabase
       .from("profiles")
       .select("email")
       .eq("id", userId)
       .maybeSingle();
-    toEmail = profile?.email ?? "";
+    toEmail = (profile?.email ?? "").trim();
   }
   if (!toEmail) {
     return { status: "failed", errorMessage: "No recipient email configured." };
+  }
+
+  const seqPrefix =
+    sequenceIndex && sequenceIndex.total > 1
+      ? `[${sequenceIndex.current}/${sequenceIndex.total}] `
+      : "";
+  const subjectLine =
+    payload.severity === "critical"
+      ? `🚨 ${seqPrefix}${payload.title}`
+      : `${seqPrefix}${payload.title}`;
+
+  // 1. Prefer Gmail / Google SMTP if configured
+  const smtpUser = (config.smtp_user || Deno.env.get("GMAIL_SMTP_USER") || "").trim();
+  const smtpPass = (secrets.smtp_app_password || Deno.env.get("GMAIL_SMTP_APP_PASSWORD") || "").replace(/\s+/g, "");
+  const smtpHost = (config.smtp_host || "smtp.gmail.com").trim();
+  const smtpPort = Number(config.smtp_port || 465);
+
+  if (smtpUser && smtpPass) {
+    try {
+      const transporter = nodemailer.createTransport({
+        host: smtpHost,
+        port: smtpPort,
+        secure: smtpPort === 465,
+        auth: {
+          user: smtpUser,
+          pass: smtpPass,
+        },
+      });
+
+      const info = await transporter.sendMail({
+        from: `CineSentinel Alerts <${smtpUser}>`,
+        to: toEmail,
+        subject: subjectLine,
+        html: formatEmailHtml(payload),
+      });
+
+      return {
+        status: "sent",
+        httpStatus: 250,
+        providerMessageId: info.messageId,
+        providerResponse: {
+          provider: "gmail_smtp",
+          accepted: info.accepted,
+          messageId: info.messageId,
+        },
+      };
+    } catch (err) {
+      return {
+        status: "failed",
+        errorMessage: `Gmail SMTP error: ${err instanceof Error ? err.message : String(err)}`,
+      };
+    }
+  }
+
+  // 2. Fallback to Resend API if configured
+  const apiKey = Deno.env.get("RESEND_API_KEY");
+  const fromEmail = Deno.env.get("RESEND_FROM_EMAIL") || "CineSentinel <onboarding@resend.dev>";
+
+  if (!apiKey) {
+    return {
+      status: "failed",
+      errorMessage: "Email not configured: enter your Gmail address & 16-char Google App Password in Settings → Email (Gmail SMTP).",
+    };
   }
 
   const res = await fetch("https://api.resend.com/emails", {
@@ -182,7 +227,7 @@ async function sendResendEmail(
     body: JSON.stringify({
       from: fromEmail,
       to: [toEmail],
-      subject: payload.severity === "critical" ? `🚨 ${payload.title}` : payload.title,
+      subject: subjectLine,
       html: formatEmailHtml(payload),
     }),
   });
@@ -208,37 +253,39 @@ async function sendResendEmail(
 async function sendTelegram(
   config: Record<string, string>,
   secrets: Record<string, string>,
-  payload: NotificationPayload
+  payload: NotificationPayload,
+  sequenceIndex?: { current: number; total: number }
 ): Promise<DispatchResult> {
-  const botToken = secrets.bot_token || Deno.env.get("TELEGRAM_BOT_TOKEN");
-  const chatId = config.chat_id;
+  const botToken = (secrets.bot_token || Deno.env.get("TELEGRAM_BOT_TOKEN") || "").trim();
+  const chatId = (config.chat_id || "").trim();
 
-  if (!botToken || !chatId) {
-    return { status: "failed", errorMessage: "Telegram bot token or chat_id missing." };
+  if (!botToken) {
+    return { status: "failed", errorMessage: "Telegram Bot Token is missing. Save your Bot Token in Settings → Telegram." };
+  }
+  if (!chatId) {
+    return {
+      status: "failed",
+      errorMessage: "Telegram Chat ID is missing. Send /start to your bot, then click 'Detect Chat ID' in Settings.",
+    };
   }
 
-  const replyMarkup =
-    payload.bookingUrl || payload.movieUrl
-      ? {
-          inline_keyboard: [
-            [
-              ...(payload.bookingUrl
-                ? [{ text: "🎟 Book Tickets Now", url: payload.bookingUrl }]
-                : []),
-              ...(payload.movieUrl
-                ? [{ text: "🎬 Movie Page", url: payload.movieUrl }]
-                : []),
-            ],
-          ],
-        }
-      : undefined;
+  const buttons: Array<{ text: string; url: string }> = [];
+  if (payload.bookingUrl) buttons.push({ text: "🎟 Book Tickets Now", url: payload.bookingUrl });
+  if (payload.movieUrl) buttons.push({ text: "🎬 Movie Page", url: payload.movieUrl });
+  const replyMarkup = buttons.length > 0 ? { inline_keyboard: [buttons] } : undefined;
+
+  const prefix =
+    sequenceIndex && sequenceIndex.total > 1
+      ? `[${sequenceIndex.current}/${sequenceIndex.total}] `
+      : "";
+  const formattedText = prefix ? `<b>${prefix}</b>` + formatTelegramMessage(payload) : formatTelegramMessage(payload);
 
   const res = await fetch(`https://api.telegram.org/bot${botToken}/sendMessage`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
       chat_id: chatId,
-      text: formatTelegramMessage(payload),
+      text: formattedText,
       parse_mode: "HTML",
       disable_web_page_preview: false,
       reply_markup: replyMarkup,
@@ -247,11 +294,17 @@ async function sendTelegram(
 
   const data = await res.json().catch(() => ({}));
   if (!res.ok || !data?.ok) {
+    let msg = data?.description || `Telegram HTTP ${res.status}`;
+    if (res.status === 401) {
+      msg = "Invalid Telegram Bot Token (401 Unauthorized). Check your token from @BotFather.";
+    } else if (String(msg).toLowerCase().includes("chat not found")) {
+      msg = `Chat ID "${chatId}" not found. Open your bot in Telegram and send /start first.`;
+    }
     return {
       status: "failed",
       httpStatus: res.status,
       providerResponse: data,
-      errorMessage: data?.description || `Telegram HTTP ${res.status}`,
+      errorMessage: msg,
     };
   }
 
@@ -263,101 +316,63 @@ async function sendTelegram(
   };
 }
 
-async function sendWhatsApp(
-  config: Record<string, string>,
-  secrets: Record<string, string>,
-  payload: NotificationPayload
-): Promise<DispatchResult> {
-  const accessToken = secrets.access_token || Deno.env.get("WHATSAPP_ACCESS_TOKEN");
-  const phoneNumberId = config.phone_number_id || Deno.env.get("WHATSAPP_PHONE_NUMBER_ID");
-  const recipientPhone = config.recipient_phone;
-
-  if (!accessToken || !phoneNumberId || !recipientPhone) {
-    return {
-      status: "failed",
-      errorMessage: "WhatsApp Business Cloud API credentials or recipient phone not configured.",
-    };
+export async function detectTelegramBotAndChats(
+  supabase: SupabaseClient,
+  userId: string,
+  botTokenOverride?: string
+): Promise<{
+  ok: boolean;
+  botUsername?: string;
+  chats?: Array<{ id: string; label: string }>;
+  error?: string;
+}> {
+  let botToken = (botTokenOverride ?? "").trim();
+  if (!botToken) {
+    const { data: provider } = await supabase
+      .from("notification_providers")
+      .select("id")
+      .eq("user_id", userId)
+      .eq("channel", "telegram")
+      .maybeSingle();
+    if (provider) {
+      const { data: secretRow } = await supabase
+        .from("notification_provider_secrets")
+        .select("secret_payload")
+        .eq("provider_id", provider.id)
+        .maybeSingle();
+      botToken = String((secretRow?.secret_payload as Record<string, string> | undefined)?.bot_token ?? "").trim();
+    }
+  }
+  if (!botToken) {
+    return { ok: false, error: "Enter or save a Telegram Bot Token first." };
   }
 
-  const res = await fetch(`https://graph.facebook.com/v21.0/${phoneNumberId}/messages`, {
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${accessToken}`,
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify({
-      messaging_product: "whatsapp",
-      to: recipientPhone,
-      type: "text",
-      text: {
-        preview_url: true,
-        body: `${payload.title}\n\n${payload.body}${payload.bookingUrl ? `\nBook: ${payload.bookingUrl}` : ""}`,
-      },
-    }),
-  });
-
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) {
-    return {
-      status: "failed",
-      httpStatus: res.status,
-      providerResponse: data,
-      errorMessage: data?.error?.message || `WhatsApp HTTP ${res.status}`,
-    };
+  const meRes = await fetch(`https://api.telegram.org/bot${botToken}/getMe`);
+  const meData = await meRes.json().catch(() => ({}));
+  if (!meRes.ok || !meData?.ok) {
+    return { ok: false, error: meData?.description || "Invalid Telegram Bot Token." };
   }
 
-  return {
-    status: "sent",
-    httpStatus: res.status,
-    providerMessageId: data?.messages?.[0]?.id,
-    providerResponse: data,
-  };
-}
-
-async function sendTwilioSms(
-  config: Record<string, string>,
-  secrets: Record<string, string>,
-  payload: NotificationPayload
-): Promise<DispatchResult> {
-  const sid = secrets.account_sid || Deno.env.get("TWILIO_ACCOUNT_SID");
-  const token = secrets.auth_token || Deno.env.get("TWILIO_AUTH_TOKEN");
-  const fromNumber = config.from_number || Deno.env.get("TWILIO_FROM_NUMBER");
-  const toNumber = config.to_number;
-
-  if (!sid || !token || !fromNumber || !toNumber) {
-    return { status: "failed", errorMessage: "Twilio SMS credentials or phone numbers not configured." };
-  }
-
-  const body = new URLSearchParams({
-    To: toNumber,
-    From: fromNumber,
-    Body: `${payload.title}: ${payload.body}${payload.bookingUrl ? ` ${payload.bookingUrl}` : ""}`.slice(0, 320),
-  });
-
-  const res = await fetch(`https://api.twilio.com/2010-04-01/Accounts/${sid}/Messages.json`, {
-    method: "POST",
-    headers: {
-      Authorization: `Basic ${btoa(`${sid}:${token}`)}`,
-      "Content-Type": "application/x-www-form-urlencoded",
-    },
-    body: body.toString(),
-  });
-
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) {
-    return {
-      status: "failed",
-      httpStatus: res.status,
-      providerResponse: data,
-      errorMessage: data?.message || `Twilio HTTP ${res.status}`,
-    };
+  const updRes = await fetch(`https://api.telegram.org/bot${botToken}/getUpdates?limit=20`);
+  const updData = await updRes.json().catch(() => ({}));
+  const seen = new Map<string, string>();
+  if (Array.isArray(updData?.result)) {
+    for (const u of updData.result) {
+      const chat = u?.message?.chat ?? u?.channel_post?.chat ?? u?.my_chat_member?.chat;
+      if (chat?.id) {
+        const idStr = String(chat.id);
+        const label = chat.username
+          ? `@${chat.username}`
+          : [chat.first_name, chat.last_name, chat.title].filter(Boolean).join(" ") || idStr;
+        seen.set(idStr, label);
+      }
+    }
   }
 
   return {
-    status: "sent",
-    httpStatus: res.status,
-    providerMessageId: data?.sid,
-    providerResponse: { sid: data?.sid, status: data?.status },
+    ok: true,
+    botUsername: meData.result?.username,
+    chats: Array.from(seen.entries()).map(([id, label]) => ({ id, label })),
   };
 }
 
